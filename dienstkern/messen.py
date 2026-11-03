@@ -77,6 +77,8 @@ class Systemspeicher(NamedTuple):
     frei_prozent: float | None      # Anteil, den das System frei nennt; None: nicht lesbar
     druck: Druckstufe
     swap_gb: float | None = None    # belegte Auslagerung in GiB; None: nicht lesbar
+    ausgelagert_gb: float | None = None   # seit dem Start des Systems insgesamt ausgelagert (Zähler, wächst nur) in GiB;
+                                          # aus zwei Ständen ergibt sich, wie viel gerade aktiv ausgelagert wird
 
 
 class _XswUsage(ctypes.Structure):
@@ -93,6 +95,43 @@ def _swap_mac() -> float | None:
 
 
 _libc = ctypes.CDLL(None) if MAC else None
+if _libc is not None:
+    _libc.mach_host_self.restype = ctypes.c_uint32
+
+
+class _VmStatistik64(ctypes.Structure):
+    """struct vm_statistics64 aus mach/vm_statistics.h (wie vm_stat sie zeigt); gebraucht wird nur swapouts."""
+    _fields_ = [("free", ctypes.c_uint32), ("active", ctypes.c_uint32), ("inactive", ctypes.c_uint32), ("wire", ctypes.c_uint32),
+                ("zero_fill", ctypes.c_uint64), ("reactivations", ctypes.c_uint64), ("pageins", ctypes.c_uint64),
+                ("pageouts", ctypes.c_uint64), ("faults", ctypes.c_uint64), ("cow_faults", ctypes.c_uint64),
+                ("lookups", ctypes.c_uint64), ("hits", ctypes.c_uint64), ("purges", ctypes.c_uint64),
+                ("purgeable", ctypes.c_uint32), ("speculative", ctypes.c_uint32), ("decompressions", ctypes.c_uint64),
+                ("compressions", ctypes.c_uint64), ("swapins", ctypes.c_uint64), ("swapouts", ctypes.c_uint64),
+                ("compressor_pages", ctypes.c_uint32), ("throttled", ctypes.c_uint32), ("external", ctypes.c_uint32),
+                ("internal", ctypes.c_uint32), ("uncompressed_in_compressor", ctypes.c_uint64)]
+
+
+_HOST_VM_INFO64 = 4
+
+
+def _ausgelagert_mac() -> float | None:
+    """Insgesamt ausgelagerte Seiten (Swapouts wie bei vm_stat) mal Seitengröße, ohne neuen Prozess."""
+    werte, anzahl = _VmStatistik64(), ctypes.c_uint32(ctypes.sizeof(_VmStatistik64) // 4)
+    if _libc.host_statistics64(_libc.mach_host_self(), _HOST_VM_INFO64, ctypes.byref(werte), ctypes.byref(anzahl)) != 0:
+        return None
+    seite = _sysctl_zahl("hw.pagesize")
+    return werte.swapouts * seite / GIB if seite else None
+
+
+def _ausgelagert_linux() -> float | None:
+    """pswpout aus /proc/vmstat (ausgelagerte Seiten seit dem Start) mal Seitengröße."""
+    try:
+        for zeile in Path("/proc/vmstat").read_text().splitlines():
+            if zeile.startswith("pswpout "):
+                return int(zeile.split()[1]) * os.sysconf("SC_PAGE_SIZE") / GIB
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _sysctl_zahl(name: str) -> int | None:
@@ -106,15 +145,17 @@ def _sysctl_zahl(name: str) -> int | None:
 def systemspeicher() -> Systemspeicher:
     """Mac: der freie Anteil, nach dem das System selbst Speicher zurückfordert (kern.memorystatus_level, wie
     `memory_pressure` ihn als "System-wide memory free percentage" zeigt), und die Druckstufe. Linux: MemAvailable je
-    MemTotal; eine Druckstufe meldet Linux so nicht, sie bleibt normal. Dazu die belegte Auslagerung."""
+    MemTotal; eine Druckstufe meldet Linux so nicht, sie bleibt normal. Dazu die belegte Auslagerung und der Zähler
+    des insgesamt Ausgelagerten (aktives Auslagern ergibt sich aus zwei Ständen, HELF-149)."""
     if MAC:
         frei, druck = _sysctl_zahl("kern.memorystatus_level"), _sysctl_zahl("kern.memorystatus_vm_pressure_level")
         stufe = Druckstufe(druck) if druck in (1, 2, 4) else Druckstufe.NORMAL
-        return Systemspeicher(float(frei) if frei is not None else None, stufe, _swap_mac())
+        return Systemspeicher(float(frei) if frei is not None else None, stufe, _swap_mac(), _ausgelagert_mac())
     try:
         werte = {z.split(":")[0]: int(z.split()[1]) for z in Path("/proc/meminfo").read_text().splitlines() if ":" in z}
         swap = (werte["SwapTotal"] - werte["SwapFree"]) * 1024 / GIB
-        return Systemspeicher(round(100 * werte["MemAvailable"] / werte["MemTotal"], 1), Druckstufe.NORMAL, swap)
+        return Systemspeicher(round(100 * werte["MemAvailable"] / werte["MemTotal"], 1), Druckstufe.NORMAL, swap,
+                              _ausgelagert_linux())
     except (OSError, KeyError, ValueError, ZeroDivisionError):
         return Systemspeicher(None, Druckstufe.NORMAL)
 

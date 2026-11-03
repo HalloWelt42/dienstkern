@@ -199,35 +199,45 @@ def dienst(kennung: str, speicher_gb: float, grenze: float | None = None) -> Die
                   Path("/tmp"), DienstStand())
 
 
-def lage(swap_gb: float, druck: Druckstufe = Druckstufe.NORMAL) -> Systemspeicher:
-    return Systemspeicher(60.0, druck, swap_gb)
+def lage(swap_gb: float, druck: Druckstufe = Druckstufe.NORMAL, ausgelagert_gb: float | None = None) -> Systemspeicher:
+    return Systemspeicher(60.0, druck, swap_gb, ausgelagert_gb)
 
 
-def test_auslagerung_kurz_und_wenig_wird_geduldet():
-    """Nur nachgestellte Werte: echte Auslagerung erzeugt kein Test."""
-    s = Speicherschutz(swap_hoechstens_gb=24, swap_geduldet_gb=4, swap_geduldet_s=300, swap_zuwachs_gb_je_min=4, swap_zuwachs_fenster_s=60)
-    # 3 GB, langsam gewachsen, eine Stunde lang: unter dem Geduldeten
-    assert knapp([(t, lage(min(3.0, t / 600), Druckstufe.WARNUNG)) for t in range(0, 3600, 10)], s) is None
-    # 10 GB für zwei Minuten bei Druck: über dem Geduldeten, aber nicht lange genug, und langsam gewachsen
-    verlauf = [(t, lage(2.0)) for t in range(0, 600, 10)] + [(t, lage(2.0 + (t - 600) / 60 * 3, Druckstufe.WARNUNG)) for t in range(600, 760, 10)]
-    verlauf = [(t, l) for t, l in verlauf if l.swap_gb <= 10] + [(t, lage(10.0, Druckstufe.WARNUNG)) for t in range(760, 880, 10)]
-    assert knapp(verlauf, s) is None
-    # alte, ruhende Auslagerung ohne Druck zählt nicht als dauerhaft
-    assert knapp([(t, lage(12.0)) for t in range(0, 3600, 10)], s) is None
+SCHUTZ = Speicherschutz(swap_hoechstens_gb=24, swap_geduldet_s=300, swap_dauer_gb_je_min=0.5, swap_zuwachs_gb_je_min=4,
+                        swap_zuwachs_fenster_s=60)
 
 
-def test_auslagerung_dauerhaft_schnell_oder_viel_ist_knapp():
-    s = Speicherschutz(swap_hoechstens_gb=24, swap_geduldet_gb=4, swap_geduldet_s=300, swap_zuwachs_gb_je_min=4, swap_zuwachs_fenster_s=60)
-    dauerhaft = [(t, lage(6.0, Druckstufe.WARNUNG)) for t in range(0, 400, 10)]
-    assert "seit über 5 Minuten mehr als 4,0 GB ausgelagert" in knapp(dauerhaft, s)
-    schnell = [(t, lage(1.0 + t / 60 * 6)) for t in range(0, 61, 1)]                 # 6 GB je Minute
-    assert "wächst um 6,0 GB je Minute" in knapp(schnell, s)
-    assert "25,0 GB ausgelagert, mehr als 24,0 GB" in knapp([(0.0, lage(25.0))], s)
-    assert knapp([(0.0, lage(25.0))], s.model_copy(update={"swap_hoechstens_gb": 0})) is None        # abgeschaltet
-    # entschieden wird dann wie bei knappem Rechner: der am weitesten über seiner Anmeldung
+def test_ruhende_auslagerung_bricht_nichts_ab():
+    """HELF-149: viel belegte, aber ruhende Auslagerung (der Zähler des Ausgelagerten steht) ist keine Not, auch nicht bei
+    Speicherdruck und auch nicht über Stunden; nur über der Obergrenze und bei Druck zählt der Bestand."""
+    ruhend = [(t, lage(18.2, Druckstufe.WARNUNG, 18.3)) for t in range(0, 3600, 10)]
+    assert knapp(ruhend, SCHUTZ) is None
+    assert knapp([(t, lage(18.2, Druckstufe.NORMAL, 18.3)) for t in range(0, 3600, 10)], SCHUTZ) is None
+    # über der Obergrenze: ohne Druck nichts, mit Druck knapp
+    assert knapp([(0.0, lage(25.0, Druckstufe.NORMAL, 25.0))], SCHUTZ) is None
+    assert "25,0 GB ausgelagert, mehr als 24,0 GB, bei Speicherdruck" in knapp([(0.0, lage(25.0, Druckstufe.WARNUNG, 25.0))], SCHUTZ)
+    assert knapp([(0.0, lage(25.0, Druckstufe.WARNUNG, 25.0))], SCHUTZ.model_copy(update={"swap_hoechstens_gb": 0})) is None
+    # wenig und kurz wird geduldet: 0,3 GB je Minute über eine Stunde bei Druck
+    assert knapp([(t, lage(5.0, Druckstufe.WARNUNG, 5.0 + t / 60 * 0.3)) for t in range(0, 3600, 10)], SCHUTZ) is None
+
+
+def test_aktives_auslagern_ist_knapp():
+    """Anhaltendes oder schnelles Auslagern bricht wie bisher ab, und zwar den Dienst, der am weitesten über seiner
+    Anmeldung liegt."""
+    schnell = [(t, lage(4.0, Druckstufe.NORMAL, 10.0 + t / 60 * 6)) for t in range(0, 61)]       # 6 GB je Minute
+    assert "es wird schnell ausgelagert: 6,0 GB je Minute" in knapp(schnell, SCHUTZ)
+    laufend = [(t, lage(8.0, Druckstufe.WARNUNG, 10.0 + t / 60 * 1.0)) for t in range(0, 400, 10)]  # 1 GB je Minute, Druck
+    assert "seit über 5 Minuten wird laufend ausgelagert (1,0 GB je Minute" in knapp(laufend, SCHUTZ)
+    # dasselbe ohne Speicherdruck zählt nicht als dauerhaft (Vorgabe), ohne diese Bedingung schon
+    ohne_druck = [(t, lage(8.0, Druckstufe.NORMAL, 10.0 + t / 60 * 1.0)) for t in range(0, 400, 10)]
+    assert knapp(ohne_druck, SCHUTZ) is None
+    assert "wird laufend ausgelagert" in knapp(ohne_druck, SCHUTZ.model_copy(update={"swap_dauer_nur_bei_druck": False}))
+    # ohne Zähler (älteres System): Ersatz aus dem Zuwachs des Bestands
+    ersatz = [(t, lage(1.0 + t / 60 * 6)) for t in range(0, 61)]
+    assert "es wird schnell ausgelagert: 6,0 GB je Minute" in knapp(ersatz, SCHUTZ)
     moss, klein = dienst("moss", 6), dienst("klein", 2)
-    e = entscheiden([(moss, 12.0), (klein, 2.1)], schnell, s)
-    assert [(x.kennung, x.anlass) for x in e] == [("moss", "knapp")] and "Auslagerung wächst" in e[0].satz
+    e = entscheiden([(moss, 12.0), (klein, 2.1)], schnell, SCHUTZ)
+    assert [(x.kennung, x.anlass) for x in e] == [("moss", "knapp")] and "schnell ausgelagert" in e[0].satz
 
 
 async def test_wache_misst_den_verlauf_der_auslagerung(tmp_path: Path):
@@ -249,7 +259,7 @@ async def test_wache_misst_den_verlauf_der_auslagerung(tmp_path: Path):
         eingriffe = await v.wache.runde()
         if eingriffe:
             break
-    assert [(e.kennung, e.anlass) for e in eingriffe] == [("dick", "knapp")] and "Auslagerung wächst" in eingriffe[0].satz
+    assert [(e.kennung, e.anlass) for e in eingriffe] == [("dick", "knapp")] and "schnell ausgelagert" in eingriffe[0].satz
     assert not offen(port) and v.stand.dienste["dick"].sperre is not None
     await v.beenden()
 

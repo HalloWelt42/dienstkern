@@ -11,10 +11,16 @@ greift ein, wenn
 - ein Dienst über seiner Höchstgrenze liegt (`speicher_grenze_gb` der Vorlage, sonst `speicher_gb` mal `faktor` plus
   `zuschlag_gb`), oder
 - der Rechner knapp wird (freier Anteil unter `frei_mindestens_prozent`, kritischer Speicherdruck des Systems, oder
-  Auslagerung: über `swap_hoechstens_gb`, schneller wachsend als `swap_zuwachs_gb_je_min`, oder länger als
-  `swap_geduldet_s` über `swap_geduldet_gb`; kurz und wenig wird geduldet): dann
+  Auslagerung, die gerade geschieht: schneller als `swap_zuwachs_gb_je_min` ausgelagert, oder länger als
+  `swap_geduldet_s` bei Speicherdruck laufend mehr als `swap_dauer_gb_je_min`; dazu belegte Auslagerung über
+  `swap_hoechstens_gb`, solange das System Speicherdruck meldet): dann
   den Dienst, der am weitesten über seinem angemeldeten Speicher liegt (mindestens `ueberschuss_mindestens_gb`). Wer
   im Rahmen seiner Anmeldung bleibt, wird nie beendet; das Entladen von Modellen entscheidet die Leitstelle.
+
+Belegte Auslagerung allein ist keine Not (HELF-149, 03.11.2026): macOS baut alte, ruhende Auslagerung nur langsam ab, und
+ein Speicherschutz, der nach dem Bestand urteilte, beendete Whisper bei normalem Arbeitsspeicher und sperrte die
+Transkription stundenlang. Gezählt wird, was gerade ausgelagert wird: aus dem Zähler des Systems (macOS swapouts wie bei
+vm_stat, Linux pswpout), ohne Zähler ersatzweise aus dem Zuwachs des Bestands.
 
 Eingreifen heißt: der Dienst wird gesperrt (Grund im Stand, übersteht Neustarts), sein Sollzustand ist aus, dann wird er
 sofort hart beendet. Er startet nicht wieder, weder nach Sollzustand noch nach Absturzregeln noch auf Befehl von außen,
@@ -59,15 +65,19 @@ class Speicherschutz(BaseModel):
     druck_kritisch: bool = Field(default=True, description="kritischer Speicherdruck des Systems gilt ebenfalls als knapp")
     ueberschuss_mindestens_gb: float = Field(default=1.0, ge=0, le=512, description="ist der Rechner knapp, wird nur ein Dienst "
                                              "beendet, der mindestens so weit über seinem angemeldeten Speicher liegt")
-    # Auslagerung: kurz und wenig ist nicht schlimm, dauerhaft, schnell wachsend oder viel schon (Nutzer 31.10.2026)
-    swap_hoechstens_gb: float = Field(default=24.0, ge=0, le=4096, description="mehr Auslagerung gilt als knapp; 0 schaltet ab")
-    swap_geduldet_gb: float = Field(default=4.0, ge=0, le=4096, description="so viel Auslagerung wird geduldet ...")
-    swap_geduldet_s: float = Field(default=300, ge=10, le=86400, description="... höchstens so lange am Stück (bei Speicherdruck)")
-    swap_dauer_nur_bei_druck: bool = Field(default=True, description="dauerhafte Auslagerung zählt nur, solange das System dabei "
-                                           "Speicherdruck meldet (alte, ruhende Auslagerung baut macOS nur langsam ab)")
-    swap_zuwachs_gb_je_min: float = Field(default=4.0, ge=0, le=4096, description="wächst die Auslagerung schneller, gilt der Rechner "
-                                          "als knapp; 0 schaltet ab")
-    swap_zuwachs_fenster_s: float = Field(default=60, ge=5, le=3600, description="über diesen Zeitraum wird der Zuwachs gemessen")
+    # Auslagerung: kurz und wenig ist nicht schlimm, dauerhaft, schnell oder viel schon (Nutzer 31.10.2026); gezählt wird,
+    # was gerade ausgelagert wird, nicht der Bestand (HELF-149)
+    swap_zuwachs_gb_je_min: float = Field(default=4.0, ge=0, le=4096, description="wird schneller ausgelagert (GB je Minute), "
+                                          "gilt der Rechner als knapp; 0 schaltet ab")
+    swap_zuwachs_fenster_s: float = Field(default=60, ge=5, le=3600, description="über diesen Zeitraum wird das Auslagern gemessen")
+    swap_dauer_gb_je_min: float = Field(default=0.5, ge=0, le=4096, description="wird länger als swap_geduldet_s laufend mehr "
+                                        "ausgelagert (GB je Minute), gilt der Rechner als knapp; 0 schaltet ab")
+    swap_geduldet_s: float = Field(default=300, ge=10, le=86400, description="so lange wird laufendes Auslagern geduldet")
+    swap_dauer_nur_bei_druck: bool = Field(default=True, description="laufendes Auslagern zählt als dauerhaft nur, solange das "
+                                           "System dabei Speicherdruck meldet")
+    swap_hoechstens_gb: float = Field(default=24.0, ge=0, le=4096, description="mehr belegte Auslagerung gilt als knapp, aber nur, "
+                                      "solange das System Speicherdruck meldet (ruhende Auslagerung baut macOS nur langsam ab); 0 "
+                                      "schaltet ab")
 
 
 def grenze_gb(v: Vorlage, s: Speicherschutz) -> float:
@@ -96,10 +106,26 @@ class Eingriff(BaseModel):
 Verlauf = Sequence[tuple[float, Systemspeicher]]     # (Uhrzeit in s, Lage), älteste zuerst, die jüngste ist jetzt
 
 
+def auslagern_je_min(verlauf: Verlauf, fenster_s: float) -> float | None:
+    """Wie viel im Fenster bis jetzt je Minute ausgelagert wurde (GiB): aus dem Zähler des Systems, ohne ihn aus dem
+    Zuwachs des Bestands. None, solange das Fenster nicht wenigstens zur Hälfte gemessen ist."""
+    if not verlauf:
+        return None
+    jetzt, lage = verlauf[-1]
+    zaehler = lage.ausgelagert_gb is not None
+    feld = (lambda x: x.ausgelagert_gb) if zaehler else (lambda x: x.swap_gb)
+    if feld(lage) is None:
+        return None
+    frueh = [(t, x) for t, x in verlauf if t >= jetzt - fenster_s and feld(x) is not None]
+    if not frueh or jetzt - frueh[0][0] < fenster_s / 2:
+        return None
+    return max(0.0, (feld(lage) - feld(frueh[0][1])) / ((jetzt - frueh[0][0]) / 60))
+
+
 def knapp(verlauf: Verlauf, s: Speicherschutz) -> str | None:
     """Warum der Rechner knapp ist; None, wenn er es nicht ist. Aus der jüngsten Lage: freier Anteil, kritischer Druck,
-    Auslagerung über der Obergrenze; aus dem Verlauf: Auslagerung wächst schnell, oder sie liegt über dem Geduldeten
-    länger als geduldet (wahlweise nur, solange das System dabei Druck meldet)."""
+    belegte Auslagerung über der Obergrenze bei Speicherdruck; aus dem Verlauf: es wird schnell ausgelagert, oder länger
+    als geduldet laufend (wahlweise nur, solange das System dabei Druck meldet). Ruhende Auslagerung zählt nie."""
     if not verlauf:
         return None
     jetzt, lage = verlauf[-1]
@@ -107,22 +133,22 @@ def knapp(verlauf: Verlauf, s: Speicherschutz) -> str | None:
         return f"der Rechner hat nur noch {lage.frei_prozent:.0f} Prozent frei"
     if s.druck_kritisch and lage.druck == Druckstufe.KRITISCH:
         return "das System meldet kritischen Speicherdruck"
-    if lage.swap_gb is None:
+    if lage.swap_gb is None and lage.ausgelagert_gb is None:
         return None
-    if s.swap_hoechstens_gb and lage.swap_gb > s.swap_hoechstens_gb:
-        return f"{_gb(lage.swap_gb)} GB ausgelagert, mehr als {_gb(s.swap_hoechstens_gb)} GB"
+    belegt = f"{_gb(lage.swap_gb)} GB belegt" if lage.swap_gb is not None else "Bestand unbekannt"
+    if s.swap_hoechstens_gb and lage.swap_gb is not None and lage.swap_gb > s.swap_hoechstens_gb and lage.druck != Druckstufe.NORMAL:
+        return f"{_gb(lage.swap_gb)} GB ausgelagert, mehr als {_gb(s.swap_hoechstens_gb)} GB, bei Speicherdruck"
     if s.swap_zuwachs_gb_je_min:
-        frueh = [(t, l) for t, l in verlauf if t >= jetzt - s.swap_zuwachs_fenster_s and l.swap_gb is not None]
-        if frueh and jetzt - frueh[0][0] >= s.swap_zuwachs_fenster_s / 2:
-            je_min = (lage.swap_gb - frueh[0][1].swap_gb) / ((jetzt - frueh[0][0]) / 60)
-            if je_min > s.swap_zuwachs_gb_je_min:
-                return f"die Auslagerung wächst um {_gb(je_min)} GB je Minute (auf {_gb(lage.swap_gb)} GB)"
-    fenster = [l for t, l in verlauf if t >= jetzt - s.swap_geduldet_s]
-    abgedeckt = verlauf[0][0] <= jetzt - s.swap_geduldet_s
-    if abgedeckt and fenster and all(l.swap_gb is not None and l.swap_gb > s.swap_geduldet_gb
-                                      and (not s.swap_dauer_nur_bei_druck or l.druck != Druckstufe.NORMAL) for l in fenster):
-        return (f"seit über {s.swap_geduldet_s / 60:.0f} Minuten mehr als {_gb(s.swap_geduldet_gb)} GB ausgelagert "
-                f"(jetzt {_gb(lage.swap_gb)} GB)")
+        je_min = auslagern_je_min(verlauf, s.swap_zuwachs_fenster_s)
+        if je_min is not None and je_min > s.swap_zuwachs_gb_je_min:
+            return f"es wird schnell ausgelagert: {_gb(je_min)} GB je Minute ({belegt})"
+    if s.swap_dauer_gb_je_min and verlauf[0][0] <= jetzt - s.swap_geduldet_s:
+        fenster = [x for t, x in verlauf if t >= jetzt - s.swap_geduldet_s]
+        druck = not s.swap_dauer_nur_bei_druck or all(x.druck != Druckstufe.NORMAL for x in fenster)
+        je_min = auslagern_je_min(verlauf, s.swap_geduldet_s)
+        if druck and je_min is not None and je_min > s.swap_dauer_gb_je_min:
+            return (f"seit über {s.swap_geduldet_s / 60:.0f} Minuten wird laufend ausgelagert ({_gb(je_min)} GB je Minute, "
+                    f"{belegt}){' bei Speicherdruck' if s.swap_dauer_nur_bei_druck else ''}")
     return None
 
 

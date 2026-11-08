@@ -70,3 +70,22 @@ def test_protokoll_ende(tmp_path: Path):
     assert protokoll_ende(datei, 10) == []
     datei.write_text("\n".join(f"zeile {i}" for i in range(50)))
     assert protokoll_ende(datei, 3) == ["zeile 47", "zeile 48", "zeile 49"]
+
+
+def test_protokoll_konsole_unter_launchd_nur_warnungen(tmp_path):
+    """MR-1: unter launchd wird die Konsole zur Datei start.log, die niemand kürzt; dort nur Warnungen und Fehler,
+    die Ablage bekommt weiter alles, und die Zeilen je Anfrage von httpx fallen weg."""
+    import logging
+
+    from dienstkern.web import protokoll_einrichten
+
+    vorher = logging.getLogger().handlers[:]
+    try:
+        protokoll_einrichten(tmp_path / "p.log", konsole_alles=False)
+        ablage, konsole = logging.getLogger().handlers
+        assert ablage.level == logging.NOTSET and konsole.level == logging.WARNING
+        assert logging.getLogger("httpx").getEffectiveLevel() == logging.WARNING
+        protokoll_einrichten(tmp_path / "p.log", konsole_alles=True)
+        assert logging.getLogger().handlers[1].level == logging.NOTSET
+    finally:
+        logging.getLogger().handlers = vorher

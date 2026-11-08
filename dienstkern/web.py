@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -72,14 +73,25 @@ def oberflaeche_ausliefern(app: FastAPI, wurzel: Path) -> None:
         return FileResponse(wurzel / "index.html", headers={"Cache-Control": "no-cache"})
 
 
-def protokoll_einrichten(datei: Path) -> None:
-    """Ausgabe des Programms in eine rotierende Datei und auf die Konsole."""
+#: Bibliotheken, die je Anfrage eine INFO-Zeile schreiben; im Protokoll zählen nur ihre Warnungen und Fehler (MR-1)
+GESPRAECHIG = ("httpx", "httpcore")
+
+
+def protokoll_einrichten(datei: Path, konsole_alles: bool | None = None) -> None:
+    """Ausgabe des Programms in eine rotierende Datei und auf die Konsole.
+
+    Die Datei ist die eine Ablage. Die Konsole zeigt alles nur im Terminal; unter launchd landet sie in einer Datei,
+    die niemand kürzt (start.log), deshalb dort nur Warnungen und Fehler. konsole_alles überstimmt die Erkennung."""
     datei.parent.mkdir(parents=True, exist_ok=True)
     form = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     ablage = logging.handlers.RotatingFileHandler(datei, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
     konsole = logging.StreamHandler()
+    if not (sys.stderr.isatty() if konsole_alles is None else konsole_alles):
+        konsole.setLevel(logging.WARNING)
     for h in (ablage, konsole):
         h.setFormatter(form)
     wurzel = logging.getLogger()
     wurzel.setLevel(logging.INFO)
     wurzel.handlers = [ablage, konsole]
+    for name in GESPRAECHIG:
+        logging.getLogger(name).setLevel(logging.WARNING)

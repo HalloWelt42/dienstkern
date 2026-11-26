@@ -10,6 +10,7 @@ ganze Gruppe. Befehlsdienste (steuerung = befehle) werden per Befehl geprüft un
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import shutil
@@ -32,6 +33,54 @@ PROTOKOLL_GRENZE = 20 * 1024 * 1024
 WARTESCHRITT_S = 0.5
 ARBEITSSPITZEN = 30            # so viele Arbeitsphasen zählen für den Bedarf
 BEDARF_ANTEIL = 0.8            # Bedarf: dieser Anteil der Phasen kam damit aus
+FORTSCHRITT_TAKT_S = 2.0       # so oft misst ein Start, ob der Dienst vorankommt
+FORTSCHRITT_MIB = 32           # so weit muss der Fußabdruck über den bisher höchsten wachsen, damit es als Fortschritt zählt
+ANTWORT_HOECHSTENS = 16 * 1024  # so viel einer Antwort der Prüfadresse wird gelesen
+
+# Gesundheitsantwort: Antwortet die Prüfadresse mit 500 oder mehr und einem JSON-Objekt, dessen `zustand` hier steht, wird
+# der Dienst ohne neuen Start nicht mehr bereit (etwa: sein Modell fehlt); der Start endet dann sofort mit `meldung`.
+# So antworten Klangwerk und Bildwerk; jede andere Antwort heißt weiter nur "noch nicht erreichbar".
+ENDGUELTIG = {"gestoert": "gestört", "ohne_zugang": "ohne Zugang"}
+
+
+def endgueltiger_grund(koerper: bytes) -> str | None:
+    """Grund aus der Antwort einer Prüfadresse, wenn sie einen endgültigen Zustand meldet; sonst None."""
+    try:
+        d = json.loads(koerper)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or d.get("zustand") not in ENDGUELTIG:
+        return None
+    meldung = str(d.get("meldung") or "").strip()[:300]
+    return f"{ENDGUELTIG[d['zustand']]}: {meldung}" if meldung else ENDGUELTIG[d["zustand"]]
+
+
+class Erreichbarkeit(BaseModel):
+    erreichbar: bool
+    aufgegeben: str | None = None       # der Dienst meldet einen endgültigen Zustand (Gesundheitsantwort): der Grund
+
+
+class Fortschritt:
+    """Ob ein startender Dienst vorankommt: er rechnet (Prozessorlast ab `aktiv_ab_prozent`) oder sein Fußabdruck wächst
+    über den bisher höchsten hinaus. Beides zählt, weil Laden nicht immer rechnet: Whisper 8 Bit über Links aufs
+    Hauptlager (SMB) rechnete beim Laden nur 1 bis 4 % eines Kerns, sein Fußabdruck wuchs aber stetig um rund 50 MB/s
+    (gemessen am 26.11.2026, MR-8)."""
+
+    def __init__(self, aktiv_ab_prozent: float, beginn: float) -> None:
+        self.aktiv_ab_prozent = aktiv_ab_prozent
+        self.zuletzt = beginn                                # Zeitpunkt des letzten Fortschritts
+        self._hoechst = 0                                    # höchster Fußabdruck bisher (Bytes)
+        self._rechenzeit: tuple[float, float] | None = None  # (Uhrzeit, Summe Rechenzeit) der letzten Messung
+
+    def messen(self, pids: list[int], tabelle: Prozesstabelle, jetzt: float) -> None:
+        fuss = sum(prozess_bytes(p) for p in pids)
+        summe = sum(tabelle.rechenzeit_s.get(p, 0.0) for p in pids)
+        rechnet = (self._rechenzeit is not None and jetzt > self._rechenzeit[0]
+                   and (summe - self._rechenzeit[1]) / (jetzt - self._rechenzeit[0]) * 100 >= self.aktiv_ab_prozent)
+        if rechnet or fuss >= self._hoechst + FORTSCHRITT_MIB * 1024 * 1024:
+            self.zuletzt = jetzt
+        self._hoechst = max(self._hoechst, fuss)
+        self._rechenzeit = (jetzt, summe)
 
 
 def anteilswert(werte: list[float], anteil: float) -> float:
@@ -105,21 +154,37 @@ class Dienst:
 
     # ── Beobachten ───────────────────────────────────────────────────────
     def erreichbar(self) -> bool:
+        return self.erreichbarkeit().erreichbar
+
+    def erreichbarkeit(self) -> Erreichbarkeit:
+        """Erreichbar nach Prüfbefehl, Prüfadresse (Antwort unter 500) oder offenem Port; bei der Prüfadresse dazu, ob
+        der Dienst einen endgültigen Zustand meldet (siehe `endgueltiger_grund`)."""
         v = self.vorlage
         if v.pruefbefehl:
             try:
-                return subprocess.run([erweitern(t, self._umgebung()) for t in v.pruefbefehl], cwd=v.ordner, env=self._umgebung(),
-                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=15).returncode == 0
+                return Erreichbarkeit(erreichbar=subprocess.run(
+                    [erweitern(t, self._umgebung()) for t in v.pruefbefehl], cwd=v.ordner, env=self._umgebung(),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15).returncode == 0)
             except (OSError, subprocess.SubprocessError):
-                return False
+                return Erreichbarkeit(erreichbar=False)
         if v.pruefadresse:
             try:
                 with urllib.request.urlopen(v.pruefadresse, timeout=2) as antwort:
-                    return antwort.status < 500
+                    return Erreichbarkeit(erreichbar=antwort.status < 500)
             except urllib.error.HTTPError as f:
-                return f.code < 500
+                if f.code < 500:
+                    return Erreichbarkeit(erreichbar=True)
+                try:
+                    koerper = f.read(ANTWORT_HOECHSTENS)
+                except OSError:
+                    koerper = b""
+                return Erreichbarkeit(erreichbar=False, aufgegeben=endgueltiger_grund(koerper))
             except (OSError, ValueError):
-                return False
+                return Erreichbarkeit(erreichbar=False)
+        return Erreichbarkeit(erreichbar=self._port_oder_gruppe())
+
+    def _port_oder_gruppe(self) -> bool:
+        v = self.vorlage
         if v.port:
             for familie, adresse in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                 try:
@@ -334,7 +399,7 @@ class Dienst:
                 return self._gestoert(f"Vorlauf scheiterte mit Code {f.returncode}{self._letzte_zeile()}")
             except (OSError, subprocess.SubprocessError) as f:
                 return self._gestoert(f"Start scheiterte: {f}")
-            return await self._warten_bis_erreichbar()
+            return await self._warten_bis_erreichbar(time.monotonic(), pruefbar=bool(self.vorlage.port or self.vorlage.pruefadresse))
 
     async def _starten_befehle(self) -> tuple[bool, str]:
         v = self.vorlage
@@ -346,30 +411,55 @@ class Dienst:
             return self._gestoert(f"Startbefehl endete mit Code {f.returncode}{self._letzte_zeile()}")
         except (OSError, subprocess.SubprocessError) as f:
             return self._gestoert(f"Startbefehl scheiterte: {f}")
-        while time.monotonic() - beginn < v.startzeit_s:
-            if await asyncio.to_thread(self.erreichbar):
-                self.zustand, self.meldung = Zustand.LAEUFT, ""
-                return True, f"gestartet in {time.monotonic() - beginn:.1f} s"
-            await asyncio.sleep(1.0)
-        return self._gestoert(f"nach {v.startzeit_s:.0f} s nicht erreichbar{self._letzte_zeile()}")
+        return await self._warten_bis_erreichbar(beginn, pruefbar=True, schritt_s=1.0)
 
-    async def _warten_bis_erreichbar(self) -> tuple[bool, str]:
-        beginn = time.monotonic()
-        while time.monotonic() - beginn < self.vorlage.startzeit_s:
+    async def _warten_bis_erreichbar(self, beginn: float, pruefbar: bool, schritt_s: float = WARTESCHRITT_S) -> tuple[bool, str]:
+        """Bis der Dienst erreichbar ist (`pruefbar`: Port, Prüfadresse oder Prüfbefehl; sonst gilt ein Prozess, der eine
+        Sekunde lebt, als gestartet). Meldet die Prüfadresse einen endgültigen Zustand, endet der Start sofort. Die
+        Startzeit zählt nur, solange der Dienst nicht vorankommt; auch mit Fortschritt endet er an der Obergrenze."""
+        fortschritt = Fortschritt(self.vorlage.aktiv_ab_prozent, beginn)
+        gemessen: float | None = None
+        while True:
+            jetzt = time.monotonic()
             if self.prozess and self.prozess.poll() is not None:
                 code = self.prozess.returncode
                 self.prozess, self.stand.gruppe = None, None
                 return self._gestoert(f"beim Start beendet mit Code {code}{self._letzte_zeile()}")
-            if (self.vorlage.port or self.vorlage.pruefadresse) and await asyncio.to_thread(self.erreichbar):
+            if pruefbar:
+                e = await asyncio.to_thread(self.erreichbarkeit)
+                if e.erreichbar:
+                    break
+                if e.aufgegeben:
+                    return await self._start_aufgeben(f"meldet nach {jetzt - beginn:.0f} s {e.aufgegeben}", mit_zeile=False)
+            elif jetzt - beginn >= 1:
                 break
-            if not (self.vorlage.port or self.vorlage.pruefadresse) and time.monotonic() - beginn >= 1:
-                break
-            await asyncio.sleep(WARTESCHRITT_S)
-        else:
-            await self._gruppe_beenden()
-            return self._gestoert(f"nach {self.vorlage.startzeit_s:.0f} s nicht erreichbar; wieder beendet{self._letzte_zeile()}")
+            if gemessen is None or jetzt - gemessen >= FORTSCHRITT_TAKT_S:
+                tabelle = await asyncio.to_thread(Prozesstabelle)
+                fortschritt.messen(self.prozesse(tabelle), tabelle, jetzt)
+                gemessen = jetzt
+                if grund := self._startzeit_um(fortschritt, beginn, jetzt):
+                    return await self._start_aufgeben(grund)
+            await asyncio.sleep(schritt_s)
         self.zustand, self.meldung = Zustand.LAEUFT, ""
         return True, f"gestartet in {time.monotonic() - beginn:.1f} s"
+
+    def _startzeit_um(self, f: Fortschritt, beginn: float, jetzt: float) -> str | None:
+        """Grund zum Aufgeben, wenn die Zeit um ist: die Startzeit ohne Fortschritt oder die Obergrenze; sonst None."""
+        v = self.vorlage
+        if jetzt - beginn >= v.start_obergrenze_s:
+            return f"nach {jetzt - beginn:.0f} s nicht erreichbar, obwohl er noch vorankam (Obergrenze {v.start_obergrenze_s:.0f} s)"
+        if jetzt - f.zuletzt < v.startzeit_s:
+            return None
+        if f.zuletzt - beginn < 1:
+            return f"nach {jetzt - beginn:.0f} s nicht erreichbar"
+        return f"nach {jetzt - beginn:.0f} s nicht erreichbar, seit {v.startzeit_s:.0f} s ohne Fortschritt"
+
+    async def _start_aufgeben(self, grund: str, mit_zeile: bool = True) -> tuple[bool, str]:
+        """Den Start beenden: die eigene Gruppe wird beendet (ein Befehlsdienst hat keine), der Dienst ist gestört."""
+        if self.stand.gruppe is not None:
+            await self._gruppe_beenden()
+            grund += "; wieder beendet"
+        return self._gestoert(grund + (self._letzte_zeile() if mit_zeile else ""))
 
     def _gestoert(self, meldung: str) -> tuple[bool, str]:
         self.zustand, self.meldung = Zustand.GESTOERT, meldung

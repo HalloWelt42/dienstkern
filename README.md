@@ -34,6 +34,24 @@ Zwei Arten der Steuerung:
 - `befehle`: der Befehl startet etwas und kehrt zurück, zum Beispiel einen Container; geprüft und angehalten wird
   dann mit eigenen Befehlen, nie per Signal.
 
+## Warten beim Start
+
+Ein Start wartet, bis der Dienst erreichbar ist (Prüfbefehl, Prüfadresse mit einer Antwort unter 500 oder offener Port).
+
+- **Startzeit ohne Fortschritt:** `startzeit_s` zählt nur, solange der Dienst nicht vorankommt. Fortschritt heißt: er
+  rechnet (Prozessorlast ab `aktiv_ab_prozent`) oder sein Fußabdruck wächst über den bisher höchsten hinaus. Laden
+  rechnet nicht immer: ein Modell über ein Netzlaufwerk lud mit 1 bis 4 % eines Kerns, sein Speicher wuchs aber stetig.
+  Gemessen wird alle 2 s an den Prozessen des Dienstes (eigene Gruppe, bei `befehle` das `prozessmuster`; ohne Muster
+  zählt die Startzeit fest).
+- **Obergrenze:** Länger als `startzeit_hoechstens_s` dauert kein Start, auch mit Fortschritt (leer: das Dreifache der
+  `startzeit_s`, nie weniger als sie).
+- **Endgültiger Zustand:** Antwortet die Prüfadresse mit 500 oder mehr und einem JSON-Objekt mit `zustand` `gestoert`
+  oder `ohne_zugang`, wird der Dienst ohne neuen Start nicht mehr bereit (etwa: sein Modell fehlt). Der Start endet
+  sofort, die Meldung nennt `meldung` aus der Antwort. Jede andere Antwort heißt nur "noch nicht erreichbar".
+
+Gibt ein Start auf, wird die eigene Gruppe beendet und der Dienst ist gestört, mit dem Grund und der letzten Zeile
+seines Protokolls.
+
 ## Nutzung
 
 ```python

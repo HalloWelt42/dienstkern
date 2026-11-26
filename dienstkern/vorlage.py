@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 KENNUNG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}(\.[a-z0-9][a-z0-9_-]{0,63})?$")
 STANDARD_PFAD = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+OBERGRENZE_FAKTOR = 3          # ohne startzeit_hoechstens_s: so viele Startzeiten darf ein Start mit Fortschritt höchstens dauern
 
 
 def pfad(wert: str) -> Path:
@@ -47,7 +48,10 @@ class Vorlage(BaseModel):
     beschreibung: str = ""
     speicher_gb: float = Field(default=1.0, ge=0, description="Schätzung bis zur ersten Messung")
     speicher_grenze_gb: float | None = Field(default=None, gt=0, description="harte Höchstgrenze: darüber beendet die Speicherwache den Dienst sofort und sperrt ihn; leer: speicher_gb mal Faktor plus Zuschlag aus den Einstellungen")
-    startzeit_s: float = Field(default=120, gt=0, description="so lange darf der Start bis zur Erreichbarkeit dauern")
+    startzeit_s: float = Field(default=120, gt=0, description="so lange darf der Start ohne Fortschritt dauern, bis er erreichbar ist "
+                                                                "(Fortschritt: er rechnet ab aktiv_ab_prozent oder sein Speicher wächst)")
+    startzeit_hoechstens_s: float | None = Field(default=None, gt=0, description="so lange darf der Start höchstens dauern, auch wenn er "
+                                                                                  "vorankommt; leer: OBERGRENZE_FAKTOR mal startzeit_s")
     anhaltezeit_s: float = Field(default=20, gt=0, description="so lange darf das Beenden dauern, danach hart")
     umgebung: dict[str, str] = Field(default_factory=dict)
     umgebung_datei: Path | None = Field(default=None, description="Datei mit Zeilen NAME=WERT, zum Beispiel die .env des Projekts")
@@ -81,11 +85,18 @@ class Vorlage(BaseModel):
                 raise ValueError("steuerung = befehle braucht port, pruefadresse oder pruefbefehl, um zu sehen, ob er läuft")
         if self.prozessmuster:
             re.compile(self.prozessmuster)
+        if self.startzeit_hoechstens_s is not None and self.startzeit_hoechstens_s < self.startzeit_s:
+            raise ValueError("startzeit_hoechstens_s ist kleiner als startzeit_s")
         # Eine relative Umgebungsdatei gilt ab dem Ordner des Dienstes wie ein relatives Programm; sonst hinge sie am
         # Arbeitsordner dessen, der die Vorlage liest (unter launchd "/")
         if self.umgebung_datei is not None and not self.umgebung_datei.is_absolute():
             self.umgebung_datei = self.ordner / self.umgebung_datei
         return self
+
+    @property
+    def start_obergrenze_s(self) -> float:
+        """Länger dauert kein Start, auch wenn der Dienst noch vorankommt (etwa ein großes Modell über ein langsames Netz)."""
+        return self.startzeit_hoechstens_s or self.startzeit_s * OBERGRENZE_FAKTOR
 
     def speicherarten(self) -> frozenset[str]:
         """Arten des Dienstes, für die eine Obergrenze des Speichers gelten kann (`Speicherschutz.obergrenze_je_art_gb`);

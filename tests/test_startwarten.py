@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from dienstkern.dienst import endgueltiger_grund
 from dienstkern.vorlage import Vorlage
+from dienstkern.zustand import Zustand
 
 from hilfen import freier_port, offen, verwalter
 
@@ -85,3 +86,26 @@ def test_endgueltiger_grund_nur_aus_den_vereinbarten_zustaenden():
     assert endgueltiger_grund(b'{"zustand": "laedt", "meldung": "noch nicht"}') is None
     assert endgueltiger_grund(b"Server got itself in trouble") is None
     assert endgueltiger_grund(b'["gestoert"]') is None
+
+
+async def test_startsperre_gilt_fuer_jeden_startweg_und_laesst_den_zustand(tmp_path: Path):
+    """Ein Programm auf dem Kern sperrt den Start (etwa: Modell fehlt); der Dienst startet nicht und bleibt aus. Auch als
+    Abhängigkeit eines anderen startet er nicht."""
+    port = freier_port()
+    dienst(tmp_path, port, "laedt", "1", "0.1", "1")
+    v = verwalter(tmp_path)
+
+    async def sperre(d):
+        return "Modell fehlt: Probe" if d.kennung == "probe" else None
+
+    v.startsperre = sperre
+    await v.runde()
+    e = await v.starten("probe")
+    assert not e.erfolg and e.meldung == "Modell fehlt: Probe"
+    assert v.dienste["probe"].zustand == Zustand.AUS and not offen(port)
+    (tmp_path / "dienste" / "nutzer.toml").write_text(
+        f'name = "Nutzer"\nordner = "{tmp_path}"\nbefehl = ["{sys.executable}", "-c", "import time; time.sleep(30)"]\n'
+        f'braucht = ["probe"]\nanhaltezeit_s = 5\n')
+    await v.runde()
+    e = await v.starten("nutzer")
+    assert not e.erfolg and "Modell fehlt: Probe" in e.meldung

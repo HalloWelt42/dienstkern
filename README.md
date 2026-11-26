@@ -52,6 +52,11 @@ Ein Start wartet, bis der Dienst erreichbar ist (Prüfbefehl, Prüfadresse mit e
 Gibt ein Start auf, wird die eigene Gruppe beendet und der Dienst ist gestört, mit dem Grund und der letzten Zeile
 seines Protokolls.
 
+Vor dem Start fragt jeder Startweg (von Hand, von außen, Sollzustand beim Hochfahren, Neustart nach Absturz, als
+Abhängigkeit) `Verwalter.startsperre`. Ein Programm auf dem Kern sagt dort, warum ein Dienst gerade nicht starten kann
+(der Maschinenraum etwa: sein Modell fehlt); der Start unterbleibt dann, und der Zustand des Dienstes bleibt, wie er ist.
+Der Kern selbst sperrt nichts.
+
 ## Nutzung
 
 ```python

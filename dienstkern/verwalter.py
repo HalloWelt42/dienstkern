@@ -161,7 +161,15 @@ class Verwalter:
                 ok, meldung = await self._mit_abhaengigkeiten(vor, (*kette, d.kennung))
                 if not ok:
                     return d._gestoert(f"{vor.vorlage.name} startet nicht: {meldung}")
+        if d.zustand != Zustand.LAEUFT and (grund := await self.startsperre(d)):
+            return False, grund
         return await d.starten()
+
+    async def startsperre(self, d: Dienst) -> str | None:
+        """Grund, warum dieser Dienst gerade nicht starten kann (etwa: sein Modell fehlt); None heißt starten. Jeder
+        Startweg fragt hier: von Hand, von außen, Sollzustand beim Hochfahren, Neustart nach Absturz, als Abhängigkeit.
+        Der Zustand des Dienstes bleibt, wie er ist. Programme auf dem Kern überschreiben das; der Kern sperrt nichts."""
+        return None
 
     async def _neustarten(self, d: Dienst) -> None:
         ok, meldung = await self._mit_abhaengigkeiten(d)

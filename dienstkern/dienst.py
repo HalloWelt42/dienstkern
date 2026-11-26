@@ -163,7 +163,7 @@ class Dienst:
         if v.pruefbefehl:
             try:
                 return Erreichbarkeit(erreichbar=subprocess.run(
-                    [erweitern(t, self._umgebung()) for t in v.pruefbefehl], cwd=v.ordner, env=self._umgebung(),
+                    [erweitern(t, self.umgebung()) for t in v.pruefbefehl], cwd=v.ordner, env=self.umgebung(),
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=15).returncode == 0)
             except (OSError, subprocess.SubprocessError):
                 return Erreichbarkeit(erreichbar=False)
@@ -265,7 +265,7 @@ class Dienst:
     def _befehl_ausfuehren(self, befehl: list[str], grenze_s: float) -> None:
         """Einmaliger Befehl (Start oder Anhalten eines Befehlsdienstes), Ausgabe ins Protokoll des Dienstes, in eigener
         Sitzung, damit nichts davon an der Prozessgruppe des Programms hängt."""
-        env = self._umgebung()
+        env = self.umgebung()
         with self._protokoll_oeffnen() as aus:
             aus.write(f"\n--- {' '.join(befehl)} ({time.strftime('%Y-%m-%d %H:%M:%S')}) ---\n".encode())
             aus.flush()
@@ -320,7 +320,9 @@ class Dienst:
             return ""
 
     # ── Starten ──────────────────────────────────────────────────────────
-    def _umgebung(self) -> dict[str, str]:
+    def umgebung(self) -> dict[str, str]:
+        """Die Umgebung, die der Dienst beim Start bekommt (nur Pfad, Heimordner, Sprache und was die Vorlage nennt); auch
+        für Befehle, die ein Programm auf dem Kern in seinem Namen ausführt (etwa eine Modellprüfung)."""
         v = self.vorlage
         env = {"PATH": v.pfad, "HOME": os.environ.get("HOME", ""), "USER": os.environ.get("USER", ""),
                "LANG": os.environ.get("LANG", "de_DE.UTF-8"), "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
@@ -365,7 +367,7 @@ class Dienst:
 
     def _ausfuehren(self) -> None:
         v = self.vorlage
-        env = self._umgebung()
+        env = self.umgebung()
         self._vorher(env)
         with self._protokoll_oeffnen() as aus:
             aus.write(f"\n--- gestartet {self.herkunft} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
@@ -405,7 +407,7 @@ class Dienst:
         v = self.vorlage
         beginn = time.monotonic()
         try:
-            await asyncio.to_thread(self._vorher, self._umgebung())
+            await asyncio.to_thread(self._vorher, self.umgebung())
             await asyncio.to_thread(self._befehl_ausfuehren, v.befehl, v.startzeit_s)
         except subprocess.CalledProcessError as f:
             return self._gestoert(f"Startbefehl endete mit Code {f.returncode}{self._letzte_zeile()}")

@@ -159,7 +159,7 @@ async def test_umgebung_ist_abgegrenzt(tmp_path: Path):
     os.environ["NICHT_WEITERGEBEN"] = "x"
     v = verwalter(tmp_path)
     await v.runde()
-    env = v.dienste["probe"]._umgebung()
+    env = v.dienste["probe"].umgebung()
     assert env["AUS_DATEI"] == "ja" and env["EIGENES"] == "1" and "NICHT_WEITERGEBEN" not in env
 
 
@@ -171,7 +171,7 @@ async def test_relative_umgebungsdatei_gilt_ab_dem_ordner(tmp_path: Path):
     await v.runde()
     vorlage = v.dienste["probe"].vorlage
     assert vorlage.umgebung_datei == vorlage.ordner / "eigen.env"
-    assert v.dienste["probe"]._umgebung()["AUS_DATEI"] == "ordner"
+    assert v.dienste["probe"].umgebung()["AUS_DATEI"] == "ordner"
 
 
 async def test_protokoll_wird_im_laufenden_betrieb_gekuerzt(tmp_path: Path, monkeypatch):
